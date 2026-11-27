@@ -21,6 +21,7 @@ python -m evals.evaluate --category math  # one category
 python -m evals.evaluate --offline        # skip live web_search cases
 python -m evals.evaluate --delay 3        # seconds between cases (rate limits)
 python -m evals.evaluate --threshold 0.8  # exit non-zero below this success rate
+python -m evals.evaluate --tool-threshold 0.8  # ...or below this tool-selection rate
 python -m evals.evaluate --publish        # also write the committed baseline.json
 ```
 
@@ -61,8 +62,12 @@ Practical guidance:
 
 - Run `--offline` or a single `--category` for quick checks.
 - Use `--delay 3` (or higher) for full runs to stay under per-minute limits.
-- These evals are a **periodic manual baseline**, not a per-commit CI gate. CI
-  runs the deterministic unit tests. Regenerate the baseline when quota allows.
+- CI runs the offline suite as the **Eval gate** on pushes to `main`
+  (`--offline --delay 3 --threshold 0.85 --tool-threshold 0.80`), skipping
+  Markdown-only pushes to save quota. See "CI and the eval gate" in the root
+  README for the secrets it needs and how to make it block production.
+- The full suite with web cases stays a manual run. Regenerate the published
+  baseline when quota allows.
 
 ## Baseline finding
 

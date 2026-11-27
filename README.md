@@ -283,7 +283,25 @@ cd backend && python -m unittest discover -s tests -v
 
 # Frontend lint + build
 cd frontend && npm run lint && npm run build
+
+# Agent eval with the same gate CI uses (needs a model key)
+cd backend && python -m evals.evaluate --offline --delay 3 --threshold 0.85 --tool-threshold 0.80
 ```
+
+### CI and the eval gate
+
+`.github/workflows/ci.yml` runs on every push to `main` (and on pull requests, minus the eval):
+
+- **Backend tests**: the unit suite, no keys needed.
+- **Frontend lint and build**.
+- **Eval gate**: the real agent on the 19 offline cases of `backend/evals/cases.jsonl`, on free-tier models. It fails when task success drops below 85% or tool selection below 80%, and posts the results table to the run summary. Pushes that touch only Markdown skip it (and pass), because each run spends roughly 40 model calls of the daily free quota. Run it by hand from the Actions tab with "Run workflow" (tick *force_eval* to ignore the docs-only skip).
+
+Repository secrets (Settings -> Secrets and variables -> Actions): `GEMINI_API_KEY` and/or `GROQ_API_KEY` (free keys; set both so a rate limit on one falls back to the other). `GITHUB_MODELS_TOKEN` is optional, with the model name in the repository variable `GITHUB_MODELS_MODEL`. Without any key the gate fails on purpose instead of passing silently.
+
+**Making the gate block production.** A red check alone does not stop Vercel, which deploys every push to `main`. Two ways to connect them:
+
+1. **Vercel Deployment Checks** (no code change): Project Settings -> Deployment Checks, add the GitHub check `Eval gate` (add `Backend tests` and `Frontend lint and build` too if you like). Vercel still builds each push, but keeps the production domain on the previous deployment until the checks pass. A failing gate can be overridden from the deployment page when a free-tier outage, not a regression, caused it.
+2. **Deploy from CI** (if Deployment Checks are not available on the plan): set `"git": { "deploymentEnabled": false }` in `vercel.json`, add a job that `needs: [backend-tests, frontend, eval]` and runs `vercel pull --yes --environment=production && vercel build --prod && vercel deploy --prebuilt --prod`, with the secrets `VERCEL_TOKEN`, `VERCEL_ORG_ID` and `VERCEL_PROJECT_ID`.
 
 ## Problem
 

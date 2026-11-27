@@ -11,6 +11,7 @@ Usage (from backend/):
     python -m evals.evaluate --category math # one category
     python -m evals.evaluate --offline       # skip live web_search cases
     python -m evals.evaluate --threshold 0.8 # exit non-zero below this success rate
+    python -m evals.evaluate --tool-threshold 0.8  # ...or below this tool-selection rate
 
 Results are written to evals/results.json and evals/results.md.
 """
@@ -18,6 +19,7 @@ Results are written to evals/results.json and evals/results.md.
 from __future__ import annotations
 
 import argparse
+import asyncio
 import json
 import re
 import sys
@@ -102,7 +104,9 @@ def run_case(graph, case: dict) -> dict:
     answer = ""
     tools: list[str] = []
     try:
-        final_state = graph.invoke(_initial_state(case["query"]))
+        # tool_node is async (it awaits MCP tools and the memory store), so the
+        # graph must run through the async API.
+        final_state = asyncio.run(graph.ainvoke(_initial_state(case["query"])))
         answer = final_state.get("final_answer") or ""
         tools = _tools_used(final_state)
     except MaxIterationsError as exc:
@@ -252,6 +256,12 @@ def main() -> int:
         help="exit non-zero if task success rate is below this",
     )
     parser.add_argument(
+        "--tool-threshold",
+        type=float,
+        default=0.0,
+        help="exit non-zero if tool selection rate is below this",
+    )
+    parser.add_argument(
         "--publish",
         action="store_true",
         help="also write evals/baseline.json (committed, served at /evals)",
@@ -297,7 +307,19 @@ def main() -> int:
         written += f" and {BASELINE_JSON.name}"
     print(f"\nResults written to {written}")
 
-    return 1 if summary["task_success_rate"] < args.threshold else 0
+    failed_gates = []
+    if summary["task_success_rate"] < args.threshold:
+        failed_gates.append(
+            f"task success {summary['task_success_rate']:.0%} < {args.threshold:.0%}"
+        )
+    if summary["tool_selection_rate"] < args.tool_threshold:
+        failed_gates.append(
+            f"tool selection {summary['tool_selection_rate']:.0%} < {args.tool_threshold:.0%}"
+        )
+    if failed_gates:
+        print("\nEval gate failed: " + "; ".join(failed_gates))
+        return 1
+    return 0
 
 
 if __name__ == "__main__":
