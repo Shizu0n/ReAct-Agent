@@ -1,11 +1,13 @@
-import { useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import type { CSSProperties, PointerEvent as ReactPointerEvent } from 'react'
 import { Code2, ExternalLink, History, Info, Menu, SquarePen, X } from 'lucide-react'
+import { AccountPanel, AuthGate } from './components/AccountPanel'
 import { ChatWorkspace } from './components/ChatWorkspace'
 import { PortfolioView } from './components/PortfolioView'
 import { ProjectMark } from './components/ProjectMark'
 import { RunHistory } from './components/RunHistory'
 import { useAgent } from './hooks/useAgent'
+import { useAuth } from './hooks/useAuth'
 
 const LEFT_SIDEBAR_MIN = 220
 const LEFT_SIDEBAR_MAX = 420
@@ -67,7 +69,19 @@ function writeShellState(patch: Partial<PersistedShellState>): void {
 }
 
 function App() {
+  const auth = useAuth()
   const { state, sendQuery, clearHistory, restoreConversation, newChat, sessionId } = useAgent()
+  const previousUserId = useRef(auth.userId)
+
+  // Switching accounts (sign in to an existing email, or sign out) must not
+  // carry the open conversation into the other account.
+  useEffect(() => {
+    const previous = previousUserId.current
+    previousUserId.current = auth.userId
+    if (previous && auth.userId && previous !== auth.userId) newChat()
+  }, [auth.userId, newChat])
+  const needsSession =
+    auth.status === 'loading' || auth.status === 'signed-out'
   const [sidebarOpen, setSidebarOpen] = useState(false)
   const [sidebarHidden, setSidebarHidden] = useState(() => readShellState().sidebarHidden)
   const [leftSidebarWidth, setLeftSidebarWidth] = useState(LEFT_SIDEBAR_DEFAULT)
@@ -226,6 +240,8 @@ function App() {
           <ExternalLink className="ml-auto h-3.5 w-3.5" />
         </a>
 
+        <AccountPanel auth={auth} />
+
         <div
           role="separator"
           aria-orientation="vertical"
@@ -241,7 +257,9 @@ function App() {
         className={`min-h-screen transition-[margin] duration-300 ${sidebarHidden ? 'lg:ml-0' : 'lg:ml-[var(--left-sidebar-width)]'}`}
         style={{ '--left-sidebar-width': `${leftSidebarWidth}px` } as CSSProperties}
       >
-        {activeTab === 'chat' ? (
+        {needsSession && activeTab !== 'portfolio' ? (
+          <AuthGate auth={auth} />
+        ) : activeTab === 'chat' ? (
           <ChatWorkspace
             state={state}
             sendQuery={sendQuery}

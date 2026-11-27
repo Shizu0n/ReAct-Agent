@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState } from 'react'
+import { identityHeaders } from '../lib/identity'
 import type { DocumentInfo, UploadResult } from '../types'
 
 // Local copy of useAgent's apiBaseUrl (the private one there is not exported).
@@ -21,7 +22,7 @@ export function useDocuments(sessionId: string) {
     if (!sessionId) return
     try {
       const response = await fetch(`${apiBaseUrl()}/documents/${sessionId}`, {
-        headers: { 'x-session-id': sessionId },
+        headers: identityHeaders(),
       })
       if (!response.ok) {
         setDocuments([])
@@ -45,7 +46,7 @@ export function useDocuments(sessionId: string) {
         // Do not set Content-Type: the browser adds the multipart boundary.
         const response = await fetch(`${apiBaseUrl()}/upload`, {
           method: 'POST',
-          headers: { 'x-session-id': sessionId },
+          headers: identityHeaders(),
           body: form,
         })
         if (!response.ok) {
@@ -69,7 +70,7 @@ export function useDocuments(sessionId: string) {
         setUploading(false)
       }
     },
-    [sessionId, uploading, listDocuments],
+    [uploading, listDocuments],
   )
 
   const deleteDocument = useCallback(
@@ -79,7 +80,7 @@ export function useDocuments(sessionId: string) {
       try {
         const response = await fetch(`${apiBaseUrl()}/documents/${sessionId}/${docId}`, {
           method: 'DELETE',
-          headers: { 'x-session-id': sessionId },
+          headers: identityHeaders(),
         })
         if (!response.ok && response.status !== 404) {
           setError(`Could not remove document (${response.status})`)

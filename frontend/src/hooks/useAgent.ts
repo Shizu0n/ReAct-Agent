@@ -10,6 +10,7 @@ import type {
   StepType,
   StreamEvent,
 } from '../types'
+import { authEnabled, currentUserId, identityHeaders, legacySessionId } from '../lib/identity'
 
 type SseParseResult = {
   events: string[]
@@ -21,26 +22,16 @@ type ApiHistoryMessage = Pick<Message, 'role' | 'content'>
 type PersistedAgentSession = Pick<AgentState, 'messages' | 'steps' | 'runSummary'>
 
 const sessionStorageKey = 'react-agent:chat-session:v1'
-const SESSION_ID_KEY = 'react-agent:session-id'
 const THREAD_ID_KEY = 'react-agent:thread-id'
 
-// Stable browser identity: scopes long-term memory, documents, and run history.
-function getOrCreateSessionId(): string {
-  if (typeof window === 'undefined') return ''
-  const existing = window.localStorage.getItem(SESSION_ID_KEY)
-  if (existing) return existing
-  const id = crypto.randomUUID()
-  window.localStorage.setItem(SESSION_ID_KEY, id)
-  return id
-}
-
-// Per-conversation id: scopes the checkpointer thread. Defaults to the session
-// id so conversations that predate threads keep their server-side checkpoint.
+// Per-conversation id: scopes the checkpointer thread. In legacy mode it
+// defaults to the session id so conversations that predate threads keep their
+// server-side checkpoint; with sign-in enabled a fresh thread starts instead.
 function getOrCreateThreadId(): string {
   if (typeof window === 'undefined') return ''
   const existing = window.localStorage.getItem(THREAD_ID_KEY)
   if (existing) return existing
-  const id = getOrCreateSessionId()
+  const id = authEnabled ? crypto.randomUUID() : legacySessionId()
   window.localStorage.setItem(THREAD_ID_KEY, id)
   return id
 }
@@ -571,7 +562,7 @@ export function useAgent() {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          'X-Session-Id': getOrCreateSessionId(),
+          ...identityHeaders(),
           'X-Thread-Id': getOrCreateThreadId(),
         },
         body: JSON.stringify({ query, stream: true, history: historyForApi(history) }),
@@ -711,7 +702,10 @@ export function useAgent() {
     if (state.isLoading) return
 
     if (!shouldUseMockFallback()) {
-      void fetch(`${apiBaseUrl()}/memory/${getOrCreateSessionId()}`, { method: 'DELETE' }).catch(
+      void fetch(`${apiBaseUrl()}/memory/${currentUserId()}`, {
+        method: 'DELETE',
+        headers: identityHeaders(),
+      }).catch(
         () => undefined,
       )
     }
@@ -726,6 +720,6 @@ export function useAgent() {
     }))
   }
 
-  const sessionId = getOrCreateSessionId()
+  const sessionId = currentUserId()
   return { state, sendQuery, clearHistory, restoreConversation, newChat, sessionId }
 }

@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
+import { identityHeaders } from '../lib/identity'
 import type { AgentResponse, ConversationEntry, RunListItem, RunListResponse } from '../types'
 
 // Restoring a conversation refetches one trace per run; cap it so a very long
@@ -41,7 +42,7 @@ export function useRunHistory(sessionId: string) {
       setListState('loading')
       try {
         const response = await fetch(`${apiBase()}/runs`, {
-          headers: { Accept: 'application/json', 'X-Session-Id': sessionId },
+          headers: { Accept: 'application/json', ...identityHeaders() },
         })
         if (!response.ok) throw new Error(String(response.status))
         const payload = (await response.json()) as RunListResponse
@@ -81,7 +82,7 @@ export function useRunHistory(sessionId: string) {
       async function load(): Promise<void> {
         try {
           const response = await fetch(`${apiBase()}/trace/${runId}`, {
-            headers: { Accept: 'application/json', 'X-Session-Id': sessionId },
+            headers: { Accept: 'application/json', ...identityHeaders() },
           })
           if (!response.ok) throw new Error(String(response.status))
           const data = (await response.json()) as AgentResponse
@@ -110,7 +111,7 @@ export function useRunHistory(sessionId: string) {
       ordered.map(async (run): Promise<ConversationEntry | null> => {
         try {
           const response = await fetch(`${apiBase()}/trace/${run.run_id}`, {
-            headers: { Accept: 'application/json', 'X-Session-Id': sessionId },
+            headers: { Accept: 'application/json', ...identityHeaders() },
           })
           if (!response.ok) return null
           const data = (await response.json()) as AgentResponse

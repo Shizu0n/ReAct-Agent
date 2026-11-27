@@ -24,6 +24,14 @@ from slowapi.errors import RateLimitExceeded
 from slowapi.middleware import SlowAPIMiddleware
 from slowapi.util import get_remote_address
 
+from agent.auth import (
+    AUTH_MODE_SUPABASE,
+    AuthError,
+    AuthUnavailable,
+    auth_mode,
+    bearer_token,
+    verify_supabase_token,
+)
 from agent.graph import (
     DOCUMENT_SEARCH_TOOL_NAME,
     MEMORY_NAMESPACE_PREFIX,
@@ -82,9 +90,20 @@ class ModelInfoResponse(BaseModel):
 
 class AgentConfigResponse(BaseModel):
     status: str
+    auth_mode: str = "anonymous"
     active_model: ModelInfoResponse | None
     fallback_models: list[ModelInfoResponse]
     tools: list[str]
+
+
+class ClaimRequest(BaseModel):
+    legacy_session_id: str
+
+
+class ClaimResponse(BaseModel):
+    status: str
+    user_id: str
+    moved: dict[str, int]
 
 
 class SuggestionsRequest(BaseModel):
@@ -273,6 +292,60 @@ def _is_valid_session_id(value: str) -> bool:
 def _get_session_id(request: Request) -> str:
     value = request.headers.get("x-session-id", "").strip()
     return value if _is_valid_session_id(value) else str(uuid.uuid4())
+
+
+async def _resolve_user_id(request: Request) -> str:
+    """The id that owns memory, documents, run history and threads.
+
+    anonymous mode: the X-Session-Id UUID (see agent/auth.py).
+    supabase mode: the Supabase Auth user id behind the Bearer token; requests
+    without a valid token get 401 and X-Session-Id is ignored."""
+    if auth_mode() != AUTH_MODE_SUPABASE:
+        return _get_session_id(request)
+    token = bearer_token(request.headers.get("authorization"))
+    if token is None:
+        raise HTTPException(
+            status_code=401,
+            detail="Sign-in required",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+    try:
+        user = await verify_supabase_token(token)
+    except AuthError:
+        raise HTTPException(
+            status_code=401,
+            detail="Invalid or expired session",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+    except AuthUnavailable as exc:
+        logger.warning("auth unavailable: %s", exc)
+        raise HTTPException(status_code=503, detail="Authentication service unavailable")
+    if not _is_valid_session_id(user.user_id):
+        raise HTTPException(status_code=401, detail="Invalid or expired session")
+    return user.user_id
+
+
+def _require_same_user(path_user_id: str, user_id: str) -> None:
+    """Routes that carry the user id in the path must not act on someone
+    else's data once identity is verified."""
+    if auth_mode() == AUTH_MODE_SUPABASE and path_user_id != user_id:
+        raise HTTPException(status_code=403, detail="Not your session")
+
+
+async def _require_thread_owner(pool, thread_id: str, user_id: str) -> None:
+    """Checkpoints are keyed by thread id alone, so in supabase mode a thread
+    that already has runs from another user is refused. New threads (no runs
+    yet) belong to whoever starts them."""
+    if auth_mode() != AUTH_MODE_SUPABASE or pool is None or thread_id == user_id:
+        return
+    async with pool.connection() as conn:
+        cur = await conn.execute(
+            "SELECT user_id FROM traces WHERE thread_id = %s AND user_id IS NOT NULL LIMIT 1",
+            (thread_id,),
+        )
+        row = await cur.fetchone()
+    if row is not None and row["user_id"] != user_id:
+        raise HTTPException(status_code=403, detail="Not your conversation")
 
 
 def _get_thread_id(request: Request, session_id: str) -> str:
@@ -542,11 +615,12 @@ async def _sse_response(iterator: AsyncIterator[dict[str, str]]) -> StreamingRes
 async def run_agent(request: Request, payload: QueryRequest):
     run_id = uuid.uuid4().hex
     started_at = time.perf_counter()
-    session_id = _get_session_id(request)
+    session_id = await _resolve_user_id(request)
     thread_id = _get_thread_id(request, session_id)
     checkpointer = getattr(request.app.state, "checkpointer", None)
     store = getattr(request.app.state, "store", None)
     pool = getattr(request.app.state, "pool", None)
+    await _require_thread_owner(pool, thread_id, session_id)
     mcp_tools = getattr(request.app.state, "mcp_tools", [])
     mcp_schemas = getattr(request.app.state, "mcp_schemas", [])
     if payload.stream:
@@ -571,11 +645,12 @@ async def run_agent(request: Request, payload: QueryRequest):
 async def stream_agent(request: Request, query: str, stream: bool = True):
     run_id = uuid.uuid4().hex
     started_at = time.perf_counter()
-    session_id = _get_session_id(request)
+    session_id = await _resolve_user_id(request)
     thread_id = _get_thread_id(request, session_id)
     checkpointer = getattr(request.app.state, "checkpointer", None)
     store = getattr(request.app.state, "store", None)
     pool = getattr(request.app.state, "pool", None)
+    await _require_thread_owner(pool, thread_id, session_id)
     mcp_tools = getattr(request.app.state, "mcp_tools", [])
     mcp_schemas = getattr(request.app.state, "mcp_schemas", [])
     if stream:
@@ -643,6 +718,7 @@ async def config(request: Request) -> AgentConfigResponse:
         active_model=models[0] if models else None,
         fallback_models=models[1:],
         tools=tools,
+        auth_mode=auth_mode(),
     )
 
 
@@ -682,10 +758,10 @@ async def list_runs(request: Request) -> RunListResponse:
     """Session-scoped run history (thread_id from X-Session-Id), newest first.
     Exempt from the rate limit: reads are cheap and a turn already spends its
     limited call on /run. Degrades to an empty list when the pool is None."""
+    session_id = await _resolve_user_id(request)
     pool = getattr(request.app.state, "pool", None)
     if pool is None:
         return RunListResponse(runs=[])
-    session_id = _get_session_id(request)
     rows = await fetch_runs(pool, session_id)
     items = []
     for row in rows:
@@ -714,7 +790,7 @@ async def list_runs(request: Request) -> RunListResponse:
 @app.get("/api/trace/{run_id}", response_model=AgentResponse)
 async def get_trace(run_id: str, request: Request) -> AgentResponse:
     pool = getattr(request.app.state, "pool", None)
-    session_id = _get_session_id(request)
+    session_id = await _resolve_user_id(request)
     if pool is not None:
         row = await fetch_trace(pool, run_id, session_id)
         if row is not None:
@@ -730,6 +806,7 @@ async def get_trace(run_id: str, request: Request) -> AgentResponse:
 async def clear_memory(session_id: str, request: Request) -> dict:
     if not _is_valid_session_id(session_id):
         raise HTTPException(status_code=400, detail="invalid session id")
+    _require_same_user(session_id, await _resolve_user_id(request))
     checkpointer = getattr(request.app.state, "checkpointer", None)
     pool = getattr(request.app.state, "pool", None)
     if checkpointer is not None:
@@ -771,7 +848,7 @@ def _is_allowed_upload(filename: str, content_type: str) -> bool:
 @app.post("/upload", response_model=UploadResponse)
 @app.post("/api/upload", response_model=UploadResponse)
 async def upload_document(request: Request, file: UploadFile = File(...)) -> UploadResponse:
-    session_id = _get_session_id(request)
+    session_id = await _resolve_user_id(request)
     pool = getattr(request.app.state, "pool", None)
     if pool is None:
         raise HTTPException(status_code=503, detail="Database unavailable")
@@ -795,6 +872,7 @@ async def upload_document(request: Request, file: UploadFile = File(...)) -> Upl
 async def list_documents(session_id: str, request: Request) -> DocumentListResponse:
     if not _is_valid_session_id(session_id):
         raise HTTPException(status_code=400, detail="invalid session id")
+    _require_same_user(session_id, await _resolve_user_id(request))
     pool = getattr(request.app.state, "pool", None)
     if pool is None:
         return DocumentListResponse(documents=[])
@@ -829,6 +907,7 @@ async def list_documents(session_id: str, request: Request) -> DocumentListRespo
 async def delete_document(session_id: str, doc_id: str, request: Request) -> dict:
     if not _is_valid_session_id(session_id) or not _is_valid_session_id(doc_id):
         raise HTTPException(status_code=400, detail="invalid id")
+    _require_same_user(session_id, await _resolve_user_id(request))
     pool = getattr(request.app.state, "pool", None)
     if pool is None:
         raise HTTPException(status_code=503, detail="Database unavailable")
@@ -841,6 +920,74 @@ async def delete_document(session_id: str, doc_id: str, request: Request) -> dic
         if cur.rowcount == 0:
             raise HTTPException(status_code=404, detail="Document not found")
     return {"status": "deleted", "doc_id": doc_id}
+
+
+@app.post("/auth/claim", response_model=ClaimResponse)
+@app.post("/api/auth/claim", response_model=ClaimResponse)
+async def claim_legacy_session(request: Request, payload: ClaimRequest) -> ClaimResponse:
+    """Move data created under a pre-login browser id (X-Session-Id) to the
+    signed-in Supabase user: run history, uploaded documents and long-term
+    memory. Conversation threads keep their ids; their traces now name the new
+    owner, so _require_thread_owner lets the user continue them.
+
+    Possessing the legacy UUID is the same proof of ownership the anonymous
+    mode always relied on. A legacy id that is itself a Supabase user id is
+    refused, so a known user id cannot be used to pull someone's account data."""
+    if auth_mode() != AUTH_MODE_SUPABASE:
+        raise HTTPException(status_code=404, detail="Claim is only available with sign-in")
+    user_id = await _resolve_user_id(request)
+    legacy = payload.legacy_session_id.strip()
+    if not _is_valid_session_id(legacy):
+        raise HTTPException(status_code=400, detail="invalid session id")
+    if legacy == user_id:
+        return ClaimResponse(status="noop", user_id=user_id, moved={})
+    pool = getattr(request.app.state, "pool", None)
+    if pool is None:
+        raise HTTPException(status_code=503, detail="Database unavailable")
+
+    old_prefix = f"{MEMORY_NAMESPACE_PREFIX}.{legacy}"
+    new_prefix = f"{MEMORY_NAMESPACE_PREFIX}.{user_id}"
+    moved: dict[str, int] = {}
+    async with pool.connection() as conn:
+        async with conn.transaction():
+            cur = await conn.execute(
+                "SELECT 1 FROM auth.users WHERE id::text = %s", (legacy,)
+            )
+            if await cur.fetchone() is not None:
+                raise HTTPException(status_code=403, detail="Cannot claim a registered user")
+            cur = await conn.execute(
+                "UPDATE traces SET user_id = %s WHERE user_id = %s", (user_id, legacy)
+            )
+            moved["runs"] = cur.rowcount
+            cur = await conn.execute(
+                "UPDATE documents SET session_id = %s WHERE session_id = %s",
+                (user_id, legacy),
+            )
+            moved["documents"] = cur.rowcount
+            await conn.execute(
+                "UPDATE document_chunks SET session_id = %s WHERE session_id = %s",
+                (user_id, legacy),
+            )
+            # Memories: copy under the new prefix (existing keys win), then drop
+            # the old rows. Store rows are keyed by (prefix, key).
+            cur = await conn.execute(
+                """
+                INSERT INTO store (prefix, key, value, created_at, updated_at, expires_at, ttl_minutes)
+                SELECT %s || substr(prefix, length(%s) + 1), key, value,
+                       created_at, updated_at, expires_at, ttl_minutes
+                FROM store
+                WHERE prefix = %s OR prefix LIKE %s
+                ON CONFLICT (prefix, key) DO NOTHING
+                """,
+                (new_prefix, old_prefix, old_prefix, f"{old_prefix}.%"),
+            )
+            moved["memories"] = cur.rowcount
+            await conn.execute(
+                "DELETE FROM store WHERE prefix = %s OR prefix LIKE %s",
+                (old_prefix, f"{old_prefix}.%"),
+            )
+    logger.info("claimed legacy session: %s", moved)
+    return ClaimResponse(status="claimed", user_id=user_id, moved=moved)
 
 
 @app.get("/", include_in_schema=False)

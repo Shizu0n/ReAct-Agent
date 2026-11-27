@@ -31,6 +31,8 @@ react-agent/
 │   └── src/
 │       ├── App.tsx           Shell: resizable left sidebar, tab navigation (Chat / About)
 │       ├── hooks/useAgent.ts SSE client, session persistence (localStorage), mock fallback
+│       ├── hooks/useAuth.ts  Supabase guest session, magic link, legacy history claim
+│       ├── lib/identity.ts   Request identity: Bearer token (Supabase) or X-Session-Id
 │       ├── components/
 │       │   ├── ChatWorkspace.tsx     Chat + reasoning trace layout
 │       │   ├── demo/ChatPanel.tsx    Message list, static starter prompts, server-generated suggestions
@@ -211,6 +213,7 @@ After each answer, the frontend POSTs the recent conversation to `/suggestions`.
 | `/config` | GET | Active model (the responder's preferred provider), fallbacks, tools. Used by the frontend on boot |
 | `/suggestions` | POST | Conversation-aware follow-up prompts. Accepts `history[]`, `tools_used[]`; returns `suggestions[]`. Rate-limit exempt |
 | `/trace/{run_id}` | GET | Returns the stored `AgentResponse` for a previous run lookup |
+| `/auth/claim` | POST | `AUTH_MODE=supabase` only. Moves runs, documents and memories stored under a pre-login browser id (`legacy_session_id`) to the signed-in user. Refuses ids that belong to a registered user |
 
 All endpoints are duplicated with an `/api/` prefix for Vercel routing compatibility.
 
@@ -258,6 +261,19 @@ vercel
 ```
 
 Vercel builds the frontend via `cd frontend && npm install && npm run build`, serves static assets from `frontend/dist`, and routes everything to `api/index.py` which imports the FastAPI app from the backend.
+
+## Accounts (optional)
+
+By default the backend runs with `AUTH_MODE=anonymous`: the browser keeps a random id in `localStorage` and sends it as `X-Session-Id`. It costs nothing to set up, but anyone who knows an id can read that history, documents and memories.
+
+`AUTH_MODE=supabase` switches to Supabase Auth (free tier):
+
+- Every request carries `Authorization: Bearer <access token>`. The backend verifies it against `{SUPABASE_URL}/auth/v1/user` (cached for 60s per token) and uses the auth user id; `X-Session-Id` is ignored. A thread or path id that belongs to another user returns 403.
+- Visitors start as Supabase anonymous users, so the demo stays one click. "Save your history with an email" attaches an email to the same user id (magic link), so nothing moves. An email that already has an account signs in to that account instead.
+- On first sign-in the frontend calls `/auth/claim` once with the old browser id, so history created before accounts existed follows the user.
+- If anonymous sign-ins are disabled in Supabase, the app shows an email sign-in form instead.
+
+The two modes are exclusive. Switch both sides together: `AUTH_MODE`, `SUPABASE_URL`, `SUPABASE_ANON_KEY` on the backend and `VITE_SUPABASE_URL`, `VITE_SUPABASE_ANON_KEY` on the frontend. In the Supabase dashboard: enable Anonymous sign-ins and the Email provider (Authentication -> Sign In / Providers), and set Site URL plus redirect URLs to the deployed origin and `http://localhost:5173` (Authentication -> URL Configuration). The built-in email sender is heavily rate-limited; add custom SMTP for real traffic.
 
 ## Validate
 
@@ -341,6 +357,11 @@ TAVILY_API_KEY=
 # MCP companion tool (optional): the deployed /mcp/ route, trailing slash.
 # Unset cleanly disables MCP — the agent runs with only its native tools.
 MCP_FETCH_SERVER_URL=
+
+# Identity (see Accounts). Default: anonymous X-Session-Id.
+AUTH_MODE=anonymous
+SUPABASE_URL=
+SUPABASE_ANON_KEY=
 ```
 
 Frontend env (optional):
@@ -348,4 +369,6 @@ Frontend env (optional):
 ```env
 VITE_API_URL=http://localhost:8000   # default: /api
 VITE_AGENT_MOCK=true                 # run without backend
+VITE_SUPABASE_URL=                   # with VITE_SUPABASE_ANON_KEY: Supabase Auth
+VITE_SUPABASE_ANON_KEY=
 ```
