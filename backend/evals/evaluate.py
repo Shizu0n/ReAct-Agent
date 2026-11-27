@@ -12,6 +12,7 @@ Usage (from backend/):
     python -m evals.evaluate --offline       # skip live web_search cases
     python -m evals.evaluate --threshold 0.8 # exit non-zero below this success rate
     python -m evals.evaluate --tool-threshold 0.8  # ...or below this tool-selection rate
+    python -m evals.evaluate --retries 3     # re-run a case that hit a provider rate limit
 
 Results are written to evals/results.json and evals/results.md.
 """
@@ -41,6 +42,13 @@ RESULTS_MD = Path(__file__).with_name("results.md")
 BASELINE_JSON = Path(__file__).with_name("baseline.json")
 
 NUMBER_RE = re.compile(r"-?\d[\d,]*(?:\.\d+)?")
+# Free-tier providers answer HTTP 429 when a per-minute request or token quota
+# runs out. That says nothing about the agent, so such a case is retried after
+# a pause instead of being scored as a failure.
+RATE_LIMIT_RE = re.compile(
+    r"\b429\b|too many requests|rate limit|resource[_ ]exhausted|quota exceeded",
+    re.IGNORECASE,
+)
 
 
 def load_cases() -> list[dict]:
@@ -98,21 +106,39 @@ def evaluate_tool_selection(expected: list[str], actual: list[str]) -> bool:
     return all(tool in actual for tool in expected)
 
 
-def run_case(graph, case: dict) -> dict:
-    started = time.perf_counter()
-    error = None
-    answer = ""
-    tools: list[str] = []
+def is_rate_limited(error: str | None) -> bool:
+    return bool(error) and RATE_LIMIT_RE.search(error) is not None
+
+
+def _attempt(graph, query: str) -> tuple[str, list[str], str | None]:
     try:
         # tool_node is async (it awaits MCP tools and the memory store), so the
         # graph must run through the async API.
-        final_state = asyncio.run(graph.ainvoke(_initial_state(case["query"])))
-        answer = final_state.get("final_answer") or ""
-        tools = _tools_used(final_state)
+        final_state = asyncio.run(graph.ainvoke(_initial_state(query)))
+        return final_state.get("final_answer") or "", _tools_used(final_state), None
     except MaxIterationsError as exc:
-        error = f"MaxIterationsError: {exc}"
+        return "", [], f"MaxIterationsError: {exc}"
     except Exception as exc:  # noqa: BLE001 - surface any failure as a failed case
-        error = f"{type(exc).__name__}: {exc}"
+        return "", [], f"{type(exc).__name__}: {exc}"
+
+
+def run_case(
+    graph,
+    case: dict,
+    retries: int = 0,
+    backoff: float = 30.0,
+    sleep=time.sleep,
+) -> dict:
+    """Run one case. When every provider is rate limited, wait backoff,
+    2*backoff, ... seconds and run it again, up to `retries` extra times."""
+    started = time.perf_counter()
+    attempts = 0
+    while True:
+        attempts += 1
+        answer, tools, error = _attempt(graph, case["query"])
+        if not is_rate_limited(error) or attempts > retries:
+            break
+        sleep(backoff * attempts)
 
     checks = case.get("checks", [])
     answer_pass = error is None and all(check_answer(answer, c) for c in checks)
@@ -130,6 +156,8 @@ def run_case(graph, case: dict) -> dict:
         "answer_pass": answer_pass,
         "tool_pass": tool_pass,
         "error": error,
+        "rate_limited": is_rate_limited(error),
+        "attempts": attempts,
         "latency_ms": round((time.perf_counter() - started) * 1000),
     }
 
@@ -138,6 +166,7 @@ def summarize(results: list[dict]) -> dict:
     total = len(results)
     answer_pass = sum(1 for r in results if r["answer_pass"])
     tool_pass = sum(1 for r in results if r["tool_pass"])
+    rate_limited = sum(1 for r in results if r.get("rate_limited"))
     categories: dict[str, dict] = {}
     for r in results:
         bucket = categories.setdefault(
@@ -150,6 +179,7 @@ def summarize(results: list[dict]) -> dict:
         "total": total,
         "answer_pass": answer_pass,
         "tool_pass": tool_pass,
+        "rate_limited": rate_limited,
         "task_success_rate": round(answer_pass / total, 4) if total else 0.0,
         "tool_selection_rate": round(tool_pass / total, 4) if total else 0.0,
         "by_category": categories,
@@ -166,9 +196,13 @@ def render_table(results: list[dict], summary: dict) -> str:
         "=" * 64,
         f"Task success:    {_pct(summary['answer_pass'], summary['total'])}",
         f"Tool selection:  {_pct(summary['tool_pass'], summary['total'])}",
-        "",
-        "By category:",
     ]
+    if summary.get("rate_limited"):
+        lines.append(
+            f"Rate limited:    {summary['rate_limited']} case(s) still hit provider "
+            "quotas after retries"
+        )
+    lines += ["", "By category:"]
     for name, bucket in sorted(summary["by_category"].items()):
         lines.append(
             f"  {name:<8} answer {_pct(bucket['answer_pass'], bucket['total'])}"
@@ -250,6 +284,18 @@ def main() -> int:
         "--delay", type=float, default=1.0, help="seconds between cases (rate limits)"
     )
     parser.add_argument(
+        "--retries",
+        type=int,
+        default=0,
+        help="re-run a case up to this many times when every provider is rate limited",
+    )
+    parser.add_argument(
+        "--backoff",
+        type=float,
+        default=30.0,
+        help="seconds to wait before the first retry; doubles, triples, ... after",
+    )
+    parser.add_argument(
         "--threshold",
         type=float,
         default=0.0,
@@ -281,10 +327,11 @@ def main() -> int:
     graph = build_graph()
     results: list[dict] = []
     for index, case in enumerate(cases):
-        result = run_case(graph, case)
+        result = run_case(graph, case, retries=args.retries, backoff=args.backoff)
         results.append(result)
         status = "ok " if result["answer_pass"] and result["tool_pass"] else "FAIL"
-        print(f"[{status}] {result['id']:<10} {result['latency_ms']:>6}ms")
+        note = f"  ({result['attempts']} attempts)" if result["attempts"] > 1 else ""
+        print(f"[{status}] {result['id']:<10} {result['latency_ms']:>6}ms{note}", flush=True)
         if args.delay and index < len(cases) - 1:
             time.sleep(args.delay)
 

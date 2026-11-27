@@ -34,6 +34,29 @@ CASE = {
 }
 
 
+RATE_LIMIT_ERROR = RuntimeError(
+    "All free model providers failed: gemini: RuntimeError: gemini request failed "
+    "with HTTP 429 Too Many Requests | groq: RuntimeError: Rate limit reached"
+)
+
+
+class FlakyGraph:
+    """Raises the given errors on the first calls, then finishes the case."""
+
+    def __init__(self, errors):
+        self._errors = list(errors)
+        self.calls = 0
+
+    async def ainvoke(self, state):
+        self.calls += 1
+        if self._errors:
+            raise self._errors.pop(0)
+        return {
+            "final_answer": "The answer is 433.",
+            "intermediate_steps": [{"action": "calculator"}],
+        }
+
+
 class EvalHarnessTests(unittest.TestCase):
     def test_run_case_executes_async_tool_node(self):
         # Regression: graph.invoke() cannot run the async tool node, so every
@@ -47,6 +70,40 @@ class EvalHarnessTests(unittest.TestCase):
         self.assertEqual(result["tools_used"], ["calculator"])
         self.assertTrue(result["answer_pass"])
         self.assertTrue(result["tool_pass"])
+
+    def test_run_case_retries_after_rate_limit(self):
+        from evals.evaluate import run_case
+
+        graph = FlakyGraph([RATE_LIMIT_ERROR, RATE_LIMIT_ERROR])
+        waits = []
+        result = run_case(graph, CASE, retries=3, backoff=10, sleep=waits.append)
+
+        self.assertEqual(graph.calls, 3)
+        self.assertEqual(waits, [10, 20])
+        self.assertEqual(result["attempts"], 3)
+        self.assertIsNone(result["error"])
+        self.assertFalse(result["rate_limited"])
+        self.assertTrue(result["answer_pass"])
+
+    def test_run_case_gives_up_after_retries(self):
+        from evals.evaluate import run_case
+
+        graph = FlakyGraph([RATE_LIMIT_ERROR] * 5)
+        result = run_case(graph, CASE, retries=2, backoff=1, sleep=lambda _: None)
+
+        self.assertEqual(graph.calls, 3)
+        self.assertTrue(result["rate_limited"])
+        self.assertFalse(result["answer_pass"])
+
+    def test_run_case_does_not_retry_other_errors(self):
+        from evals.evaluate import run_case
+
+        graph = FlakyGraph([ValueError("bad tool arguments")])
+        result = run_case(graph, CASE, retries=3, backoff=1, sleep=lambda _: None)
+
+        self.assertEqual(graph.calls, 1)
+        self.assertFalse(result["rate_limited"])
+        self.assertEqual(result["error"], "ValueError: bad tool arguments")
 
     def _main(self, answer, threshold, tool_threshold=0.0, responses=None):
         from agent.graph import build_graph

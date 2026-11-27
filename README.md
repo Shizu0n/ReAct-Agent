@@ -285,7 +285,7 @@ cd backend && python -m unittest discover -s tests -v
 cd frontend && npm run lint && npm run build
 
 # Agent eval with the same gate CI uses (needs a model key)
-cd backend && python -m evals.evaluate --offline --delay 3 --threshold 0.85 --tool-threshold 0.80
+cd backend && python -m evals.evaluate --offline --delay 10 --retries 3 --backoff 30 --threshold 0.85 --tool-threshold 0.80
 ```
 
 ### CI and the eval gate
