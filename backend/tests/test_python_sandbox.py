@@ -99,12 +99,14 @@ class SandboxPreludeTests(unittest.TestCase):
 @unittest.skipUnless(POSIX, "resource limits are POSIX-only")
 class SandboxLimitTests(unittest.TestCase):
     def test_memory_limit(self):
-        with mock.patch.dict(os.environ, {"PYTHON_EXECUTOR_MEMORY_MB": "128"}):
+        # 192 MB, not lower: without cached .pyc files the sandbox compiles
+        # numpy and sympy at import time, which needs ~150 MB of address space.
+        with mock.patch.dict(os.environ, {"PYTHON_EXECUTOR_MEMORY_MB": "192"}):
             result = python_executor.invoke(
                 {"code": "data = bytearray(512 * 1024 * 1024)\nprint(len(data))"}
             )
         self.assertTrue(result.startswith("Error: MemoryError"), result)
-        self.assertIn("128 MB", result)
+        self.assertIn("192 MB", result)
 
     def test_cpu_limit(self):
         with mock.patch.dict(
@@ -132,6 +134,15 @@ class SandboxLimitTests(unittest.TestCase):
 
 
 class SandboxRegressionTests(unittest.TestCase):
+    def test_user_code_cannot_call_compile(self):
+        # compile stays available to importlib (needed when no .pyc is cached).
+        # User code is stopped by the AST check first and by the runtime
+        # compile guard as a second layer.
+        result = python_executor.invoke(
+            {"code": "c = __builtins__.compile\nprint(c('1', 'x', 'eval'))"}
+        )
+        self.assertTrue(result.startswith("Error"), result)
+
     def test_sympy_lazy_submodule_imports_work(self):
         # Solving a quadratic lazily loads sympy submodules through importlib,
         # which used to trip the import hook ("import '_io' is not allowed").

@@ -361,8 +361,21 @@ def _safe_exec(source, globals=None, locals=None):
         return _real_exec(source, globals)
     return _real_exec(source, globals, locals)
 
+_real_compile = builtins.compile
+
+def _safe_compile(*args, **kwargs):
+    # importlib compiles module source when no .pyc is cached (common on fresh
+    # installs), so allowed packages and the import machinery keep compile.
+    try:
+        package = sys._getframe(1).f_globals.get("__package__", "") or ""
+    except Exception:
+        package = ""
+    if package.split(".")[0] not in _ALLOWED_MODULES and package not in _IMPORT_MACHINERY:
+        raise RuntimeError("compile is not allowed in this sandbox")
+    return _real_compile(*args, **kwargs)
+
 builtins.__import__ = _safe_import
-_compile = builtins.compile
+_compile = _real_compile
 _exec = _real_exec
 _delattr = builtins.delattr
 _hasattr = builtins.hasattr
@@ -375,6 +388,7 @@ for name in list(_BLOCKED):
         except AttributeError:
             pass
 builtins.exec = _safe_exec
+builtins.compile = _safe_compile
 del builtins
 """.strip()
     timeout_seconds = _env_int(

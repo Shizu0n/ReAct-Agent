@@ -30,8 +30,10 @@ jobs:
           python-version: ${{ env.PYTHON_VERSION }}
           cache: pip
           cache-dependency-path: requirements.txt
+      # requirements.txt is what Vercel installs. sympy and numpy are not in it,
+      # but python_executor uses them when present and the tests cover that path.
       - name: Install dependencies
-        run: pip install -r requirements.txt pytest pytest-asyncio
+        run: pip install -r requirements.txt pytest pytest-asyncio sympy numpy
       - name: Run unit tests
         working-directory: backend
         env:
@@ -117,6 +119,7 @@ jobs:
           python-version: ${{ env.PYTHON_VERSION }}
           cache: pip
           cache-dependency-path: requirements.txt
+      # Same packages as production (Vercel), so the gate scores the deployed agent.
       - name: Install dependencies
         if: steps.changes.outputs.run == 'true'
         run: pip install -r requirements.txt
