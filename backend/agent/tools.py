@@ -16,6 +16,12 @@ _NUMPY_AVAILABLE = importlib.util.find_spec("numpy") is not None
 DEFAULT_TAVILY_MAX_RESULTS = 2
 DEFAULT_TAVILY_SNIPPET_CHARS = 360
 DEFAULT_PYTHON_EXECUTOR_TIMEOUT_SECONDS = 30
+DEFAULT_PYTHON_EXECUTOR_CPU_SECONDS = 10
+DEFAULT_PYTHON_EXECUTOR_MEMORY_MB = 256
+DEFAULT_PYTHON_EXECUTOR_OUTPUT_KB = 64
+# Environment variables the sandboxed interpreter may see. Everything else in
+# os.environ (provider API keys, database URLs, CRON_SECRET) is withheld.
+_SANDBOX_ENV_PASSTHROUGH = ("PATH", "SYSTEMROOT", "WINDIR")
 
 _SAFE_IMPORT_STATEMENTS = (
     r"from\s+sympy\s+import\s+(?:symbols|Eq|solve|simplify|expand|factor|Rational)"
@@ -264,7 +270,9 @@ def python_executor(code: str) -> str:
         redundant safe imports for sympy/numpy are stripped before execution.
         Other imports and unsafe builtins such as open, eval, exec, compile,
         globals, locals, vars, getattr, setattr, and __import__ are unavailable.
-        Runtime errors are returned as strings.
+        The code runs in a separate interpreter with an empty environment (no
+        server secrets), no network sockets, and CPU, memory, output-size and
+        wall-clock limits. Runtime errors are returned as strings.
     """
     code = normalize_python_code_input(code)
     if not _SYMPY_AVAILABLE and re.search(
@@ -279,6 +287,16 @@ def python_executor(code: str) -> str:
     if validation_error is not None:
         return validation_error
 
+    cpu_seconds = _env_int(
+        "PYTHON_EXECUTOR_CPU_SECONDS", DEFAULT_PYTHON_EXECUTOR_CPU_SECONDS, 1, 60
+    )
+    memory_mb = _env_int(
+        "PYTHON_EXECUTOR_MEMORY_MB", DEFAULT_PYTHON_EXECUTOR_MEMORY_MB, 64, 2048
+    )
+    output_kb = _env_int(
+        "PYTHON_EXECUTOR_OUTPUT_KB", DEFAULT_PYTHON_EXECUTOR_OUTPUT_KB, 4, 1024
+    )
+    limits_prelude = sandbox_prelude(cpu_seconds, memory_mb, output_kb)
     safe_wrapper = """
 import sys, builtins
 
@@ -310,6 +328,11 @@ _ALLOWED_MODULES = {
     "itertools", "functools", "sympy", "numpy",
 }
 
+# importlib's own frames import low-level modules (e.g. _io) while loading a
+# module that already passed this hook, such as a lazily imported sympy
+# submodule. User code cannot import importlib, so trusting it is safe.
+_IMPORT_MACHINERY = {"importlib"}
+
 _real_import = builtins.__import__
 _real_exec = builtins.exec
 
@@ -319,7 +342,7 @@ def _safe_import(name, *args, **kwargs):
     package = ""
     if args and isinstance(args[0], dict):
         package = args[0].get("__package__", "") or ""
-    if package.split(".")[0] in _ALLOWED_MODULES:
+    if package.split(".")[0] in _ALLOWED_MODULES or package in _IMPORT_MACHINERY:
         return _real_import(name, *args, **kwargs)
     if top not in _ALLOWED_MODULES:
         raise ImportError(f"import '{name}' is not allowed in this sandbox")
@@ -330,7 +353,7 @@ def _safe_exec(source, globals=None, locals=None):
         package = sys._getframe(1).f_globals.get("__package__", "") or ""
     except Exception:
         package = ""
-    if package.split(".")[0] not in _ALLOWED_MODULES:
+    if package.split(".")[0] not in _ALLOWED_MODULES and package not in _IMPORT_MACHINERY:
         raise RuntimeError("exec is not allowed in this sandbox")
     if globals is None:
         return _real_exec(source)
@@ -360,42 +383,131 @@ del builtins
         1,
         60,
     )
-    tmp_path: str | None = None
-    try:
-        with tempfile.NamedTemporaryFile(
-            suffix=".py",
-            mode="w",
-            encoding="utf-8",
-            delete=False,
-        ) as tmp_file:
-            tmp_path = tmp_file.name
-            tmp_file.write(
-                f"{safe_wrapper}\n"
+    output_limit = output_kb * 1024
+    with tempfile.TemporaryDirectory(prefix="pyexec-") as workdir:
+        script_path = os.path.join(workdir, "main.py")
+        stdout_path = os.path.join(workdir, "stdout.txt")
+        stderr_path = os.path.join(workdir, "stderr.txt")
+        with open(script_path, "w", encoding="utf-8") as script:
+            script.write(
+                f"{limits_prelude}\n{safe_wrapper}\n"
                 f"_USER_CODE = {code!r}\n"
                 "_exec(_compile(_USER_CODE, '<python_executor>', 'exec'))"
             )
-
-        result = subprocess.run(
-            [sys.executable, tmp_path],
-            capture_output=True,
-            text=True,
-            timeout=timeout_seconds,
-            env={**os.environ, "PYTHONPATH": ""},
-        )
-    except subprocess.TimeoutExpired:
-        return f"Error: execution timed out ({timeout_seconds}s limit)."
-    finally:
-        if tmp_path is not None:
-            try:
-                os.unlink(tmp_path)
-            except OSError:
-                pass
+        try:
+            with open(stdout_path, "wb") as stdout, open(stderr_path, "wb") as stderr:
+                result = subprocess.run(
+                    # -I: isolated mode (ignores PYTHON* env vars, user site and
+                    # the script directory on sys.path); -B: no .pyc writes.
+                    [sys.executable, "-I", "-B", script_path],
+                    stdin=subprocess.DEVNULL,
+                    stdout=stdout,
+                    stderr=stderr,
+                    cwd=workdir,
+                    timeout=timeout_seconds,
+                    env=sandbox_environment(workdir),
+                )
+        except subprocess.TimeoutExpired:
+            return f"Error: execution timed out ({timeout_seconds}s limit)."
+        stdout_text = _read_capped(stdout_path, output_limit)
+        stderr_text = _read_capped(stderr_path, output_limit)
 
     if result.returncode != 0:
-        return f"Error: {_sanitize_python_executor_error(result.stderr)}"
+        return f"Error: {_describe_failure(result.returncode, stderr_text, cpu_seconds, memory_mb, output_kb)}"
 
-    output = result.stdout.strip()
+    output = stdout_text.strip()
     return output if output else "No output."
+
+
+def sandbox_prelude(cpu_seconds: int, memory_mb: int, output_kb: int) -> str:
+    """Trusted code the sandboxed child runs before any user code: OS resource
+    limits plus a socket module that refuses to open connections."""
+    # Limits are applied by the child to itself before any user code runs
+    # (lowering a limit needs no privilege). This avoids preexec_fn, which is
+    # unsafe in a threaded server. On Windows the resource module does not
+    # exist: the clean env, import allowlist and wall-clock timeout still apply.
+    return f"""
+try:
+    import resource as _resource
+    def _cap(_name, _value):
+        _limit = getattr(_resource, _name, None)
+        if _limit is None:
+            return
+        try:
+            _resource.setrlimit(_limit, (_value, _value))
+        except (ValueError, OSError):
+            pass
+    _cap("RLIMIT_CPU", {cpu_seconds})
+    _cap("RLIMIT_AS", {memory_mb * 1024 * 1024})
+    _cap("RLIMIT_FSIZE", {output_kb * 1024})
+    _cap("RLIMIT_CORE", 0)
+    del _cap, _resource
+except ImportError:
+    pass
+
+import socket as _socket
+def _no_network(*_args, **_kwargs):
+    raise PermissionError("network access is disabled in this sandbox")
+for _attr in ("socket", "create_connection", "create_server", "getaddrinfo",
+              "gethostbyname", "gethostbyname_ex", "socketpair", "fromfd"):
+    if hasattr(_socket, _attr):
+        setattr(_socket, _attr, _no_network)
+del _socket, _attr
+""".strip()
+
+
+def sandbox_environment(workdir: str) -> dict[str, str]:
+    """Minimal environment for the sandboxed interpreter: no API keys, database
+    URLs or other server secrets, single-threaded BLAS so the memory cap holds,
+    and HOME/TMPDIR pointed at the throwaway working directory."""
+    env = {
+        name: os.environ[name]
+        for name in _SANDBOX_ENV_PASSTHROUGH
+        if name in os.environ
+    }
+    env.update(
+        {
+            "HOME": workdir,
+            "TMPDIR": workdir,
+            "TEMP": workdir,
+            "TMP": workdir,
+            "LANG": "C.UTF-8",
+            "PYTHONIOENCODING": "utf-8",
+            "PYTHONDONTWRITEBYTECODE": "1",
+            "OPENBLAS_NUM_THREADS": "1",
+            "OMP_NUM_THREADS": "1",
+            "MKL_NUM_THREADS": "1",
+        }
+    )
+    return env
+
+
+def _read_capped(path: str, limit: int) -> str:
+    try:
+        with open(path, "rb") as handle:
+            data = handle.read(limit)
+    except OSError:
+        return ""
+    return data.decode("utf-8", errors="replace")
+
+
+def _describe_failure(
+    returncode: int, stderr: str, cpu_seconds: int, memory_mb: int, output_kb: int
+) -> str:
+    """Translate resource-limit kills into readable errors for the agent."""
+    last_line = _sanitize_python_executor_error(stderr) if stderr.strip() else ""
+    if returncode == -24:  # SIGXCPU
+        return f"execution exceeded the CPU limit ({cpu_seconds}s)."
+    if returncode == -9:  # SIGKILL: hard CPU limit or the kernel OOM killer
+        return (
+            f"execution was killed after exceeding a resource limit "
+            f"({cpu_seconds}s CPU, {memory_mb} MB memory)."
+        )
+    if last_line.startswith("MemoryError"):
+        return f"MemoryError: execution exceeded the memory limit ({memory_mb} MB)."
+    if "File too large" in stderr or returncode == -25:  # SIGXFSZ
+        return f"output exceeded the {output_kb} KB limit."
+    return last_line or "Unknown subprocess error."
 
 
 _MATH_NAMES = {
