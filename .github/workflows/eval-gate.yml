@@ -1,0 +1,97 @@
+name: Eval gate
+
+# Runs the real agent against the labelled offline cases on free-tier models
+# and fails below the thresholds. It is wired to Vercel Deployment Checks:
+# Vercel sends `vercel.deployment.ready` for each deployment, this workflow
+# scores the commit that was deployed, and the last step reports the check
+# "Vercel - react-agent: eval-gate" back to Vercel. Production keeps serving
+# the previous deployment until that check passes. If the gate fails, the
+# report step never runs, so the new deployment stays unpromoted (fail closed);
+# override it with "Promote" on the deployment page when a free-tier outage,
+# not a regression, caused the failure.
+#
+# Each run spends roughly 40 model calls of the daily free quota, so it runs
+# only for production deployments (and by hand from the Actions tab).
+
+on:
+  repository_dispatch:
+    types: [vercel.deployment.ready]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  statuses: write
+
+concurrency:
+  group: eval-gate-${{ github.event.client_payload.git.sha || github.sha }}
+  cancel-in-progress: true
+
+env:
+  PYTHON_VERSION: "3.12"
+  EVAL_THRESHOLD: "0.85"
+  EVAL_TOOL_THRESHOLD: "0.80"
+
+jobs:
+  eval:
+    name: Eval gate
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      github.event.client_payload.environment == 'production'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      # repository_dispatch runs on the tip of the default branch; score the
+      # commit Vercel actually deployed instead.
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.client_payload.git.sha || github.sha }}
+      - name: Check model secrets
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+          GITHUB_MODELS_TOKEN: ${{ secrets.GITHUB_MODELS_TOKEN }}
+        run: |
+          if [ -z "$GEMINI_API_KEY$GROQ_API_KEY$GITHUB_MODELS_TOKEN" ]; then
+            echo "::error title=Eval gate::No model key. Add GEMINI_API_KEY and/or GROQ_API_KEY under Settings > Secrets and variables > Actions."
+            exit 1
+          fi
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+          cache-dependency-path: requirements.txt
+      # Same packages as production (Vercel), so the gate scores the deployed agent.
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+      - name: Run eval suite
+        working-directory: backend
+        env:
+          REACT_AGENT_SKIP_DOTENV: "1"
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+          GITHUB_MODELS_TOKEN: ${{ secrets.GITHUB_MODELS_TOKEN }}
+          GITHUB_MODELS_MODEL: ${{ vars.GITHUB_MODELS_MODEL }}
+        # Free tiers allow only a few requests (Gemini) or tokens (Groq) per
+        # minute: space the cases out, and re-run a case that still hit HTTP 429
+        # after 30s, 60s and 90s instead of scoring the quota as an agent failure.
+        run: >
+          python -m evals.evaluate --offline --delay 10 --retries 3 --backoff 30
+          --threshold "$EVAL_THRESHOLD" --tool-threshold "$EVAL_TOOL_THRESHOLD"
+      - name: Publish results
+        if: always()
+        working-directory: backend
+        run: |
+          if [ -f evals/results.md ]; then cat evals/results.md >> "$GITHUB_STEP_SUMMARY"; fi
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: eval-results
+          path: |
+            backend/evals/results.json
+            backend/evals/results.md
+          if-no-files-found: ignore
+      - name: Notify Vercel
+        if: github.event_name == 'repository_dispatch'
+        uses: vercel/repository-dispatch/actions/status@v1
+        with:
+          name: "Vercel - react-agent: eval-gate"

@@ -66,11 +66,11 @@ Practical guidance:
 - A case that fails because every provider answered HTTP 429 says nothing about
   the agent. `--retries N` re-runs it after `--backoff` seconds, then twice and
   three times that, and the summary counts cases that stayed rate limited.
-- CI runs the offline suite as the **Eval gate** on pushes to `main`
-  (`--offline --delay 10 --retries 3 --backoff 30 --threshold 0.85
-  --tool-threshold 0.80`), skipping
-  Markdown-only pushes to save quota. See "CI and the eval gate" in the root
-  README for the secrets it needs and how to make it block production.
+- The **Eval gate** workflow (`.github/workflows/eval-gate.yml`) runs the
+  offline suite (`--offline --delay 10 --retries 3 --backoff 30 --threshold 0.85
+  --tool-threshold 0.80`) for each production deployment Vercel reports, and
+  Vercel promotes the deployment only after it passes. See "CI and the eval
+  gate" in the root README for the secrets it needs.
 - The full suite with web cases stays a manual run. Regenerate the published
   baseline when quota allows.
 

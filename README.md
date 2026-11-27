@@ -290,18 +290,16 @@ cd backend && python -m evals.evaluate --offline --delay 10 --retries 3 --backof
 
 ### CI and the eval gate
 
-`.github/workflows/ci.yml` runs on every push to `main` (and on pull requests, minus the eval):
+`.github/workflows/ci.yml` runs on every push to `main` and on pull requests:
 
 - **Backend tests**: the unit suite, no keys needed.
 - **Frontend lint and build**.
-- **Eval gate**: the real agent on the 19 offline cases of `backend/evals/cases.jsonl`, on free-tier models. It fails when task success drops below 85% or tool selection below 80%, and posts the results table to the run summary. Pushes that touch only Markdown skip it (and pass), because each run spends roughly 40 model calls of the daily free quota. Run it by hand from the Actions tab with "Run workflow" (tick *force_eval* to ignore the docs-only skip).
 
-Repository secrets (Settings -> Secrets and variables -> Actions): `GEMINI_API_KEY` and/or `GROQ_API_KEY` (free keys; set both so a rate limit on one falls back to the other). `GITHUB_MODELS_TOKEN` is optional, with the model name in the repository variable `GITHUB_MODELS_MODEL`. Without any key the gate fails on purpose instead of passing silently.
+`.github/workflows/eval-gate.yml` is the **Eval gate**: the real agent on the 19 offline cases of `backend/evals/cases.jsonl`, on free-tier models. It fails when task success drops below 85% or tool selection below 80%, and posts the results table to the run summary. Cases that hit a free-tier rate limit are retried after 30s, 60s and 90s instead of counting as failures.
 
-**Making the gate block production.** A red check alone does not stop Vercel, which deploys every push to `main`. Two ways to connect them:
+**How it blocks production.** Vercel sends a `vercel.deployment.ready` event to the repository for each deployment. The gate runs on production ones, scores the exact commit that was deployed, and its last step reports the check `Vercel - react-agent: eval-gate` back to Vercel. That check is required under Project Settings -> Build and Deployment -> Deployment Checks, so Vercel builds every push but keeps the production domain on the previous deployment until the gate passes. A failed gate reports nothing, so the deployment stays unpromoted; when a free-tier outage rather than a regression caused it, promote the deployment by hand from its page. You can also run the gate from the Actions tab ("Run workflow"); a manual run reports nothing to Vercel.
 
-1. **Vercel Deployment Checks** (no code change): Project Settings -> Deployment Checks, add the GitHub check `Eval gate` (add `Backend tests` and `Frontend lint and build` too if you like). Vercel still builds each push, but keeps the production domain on the previous deployment until the checks pass. A failing gate can be overridden from the deployment page when a free-tier outage, not a regression, caused it.
-2. **Deploy from CI** (if Deployment Checks are not available on the plan): set `"git": { "deploymentEnabled": false }` in `vercel.json`, add a job that `needs: [backend-tests, frontend, eval]` and runs `vercel pull --yes --environment=production && vercel build --prod && vercel deploy --prebuilt --prod`, with the secrets `VERCEL_TOKEN`, `VERCEL_ORG_ID` and `VERCEL_PROJECT_ID`.
+Each run spends roughly 40 model calls of the daily free quota. Repository secrets (Settings -> Secrets and variables -> Actions): `GEMINI_API_KEY` and/or `GROQ_API_KEY` (free keys; set both so a rate limit on one falls back to the other). `GITHUB_MODELS_TOKEN` is optional, with the model name in the repository variable `GITHUB_MODELS_MODEL`. Without any key the gate fails on purpose instead of passing silently.
 
 ## Problem
 
