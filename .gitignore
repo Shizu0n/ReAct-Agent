@@ -22,8 +22,8 @@ graphify-out/
 .graphifyignore
 .claude/*
 !.claude/settings.json
+!.claude/rules/
 CLAUDE.md
-!/CLAUDE.md
 AGENTS.md
 *.log
 .dev-*.log
