@@ -20,7 +20,9 @@ frontend/.env.*
 !frontend/.env.example
 graphify-out/
 .graphifyignore
-.claude/
+.claude/*
+!.claude/settings.json
+!.claude/rules/
 CLAUDE.md
 AGENTS.md
 *.log
